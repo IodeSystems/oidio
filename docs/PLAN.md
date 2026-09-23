@@ -204,18 +204,57 @@ similarity computed directly (no `SpeakerEmbeddingManager` persistent store);
 
 ## Icebox (deferred, opt-in)
 
-- **audio.cpp ([0xShug0/audio.cpp](https://github.com/0xShug0/audio.cpp)) as a GPU
-  engine path.** Pure-C++/GGML inference with its own OpenAI-compatible server,
-  CUDA-optimized (the box has an RTX 5090; oidio is CPU-only). v0.1 (Jun 2026),
-  C++-only (no Go bindings), GGUF + broad streaming not done yet — too early to
-  bind into oidio. **Not for TTS** (Kokoro/generic solutions are fine — no
-  interest). What's actually compelling:
-  - **Streaming diarization (Sortformer).** sherpa diarization is offline-only;
-    Sortformer is a streaming model → the realtime-diarization we shelved becomes
-    possible. **Synthesis worth noting:** run oidio's stateless `resolveSpeakers`
-    identity layer *on top of* Sortformer's live segments → **realtime speaker
-    UUIDs**, which neither tool does alone.
-  - GPU STT (Parakeet-TDT / Qwen3-ASR) if CPU latency ever bites.
-  - **Cheap integration path** (no rewrite): run audio.cpp's server, let corrallm
-    proxy it as a second audio backend — same pattern oidio uses. Revisit when it
-    matures past v0.1.
+- **NeMo-Speech.cpp ([NVIDIA/NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp))
+  as a GPU engine path.** Replaces the audio.cpp entry that sat here: same idea —
+  C++/ggml inference with its own OpenAI-shaped server, CUDA for the RTX 5090
+  while oidio stays CPU-only — but NVIDIA's own, Apache-2.0, GGUF, with prebuilt
+  linux-x86_64 CUDA/Vulkan/CPU and macOS Metal archives per release. It is the
+  better occupant because it is the upstream for the models we already want
+  (Sortformer, Parakeet, Nemotron) rather than a third party chasing them, and
+  because it already covers **all four** of our surfaces in one process:
+  `/v1/audio/transcriptions`, `/v1/audio/speech`, `/v1/audio/translations` +
+  `/v1/translations`, `/v1/audio/diarizations`, and a realtime transcription
+  WebSocket at `/v1/audio/transcriptions/realtime`. **It has `/health` and
+  `/ready`** — unauthenticated, 200 when the model is loaded and 503 when it is
+  not — so corrallm's spawn gate works against it unshimmed, which is not true of
+  every backend we have adopted.
+
+  It is still **not a drop-in**, and these are the deviations a proxy has to
+  absorb rather than surprises to discover in production:
+  - **WAV only.** Uploads must be RIFF/WAVE PCM16 or float32, mono/stereo,
+    8–96 kHz (`src/common/audio_file.cpp`); mp3/m4a/webm/flac are rejected at the
+    parser. OpenAI clients send all of those, so something has to transcode.
+  - **Diarization shape is not ours.** `diarization=true` requires
+    `response_format=verbose_json` and tags **`words[]`** with an integer
+    `speaker` — there is no `segments[]` on that route, and `num_speakers` is
+    computed internally but never serialized. The standalone
+    `/v1/audio/diarizations` route returns `segments:[{start,end,speaker}]` with
+    **no `text`**. Our `speaker`-on-segments + `speakers[]` voiceprint array is
+    ours; nothing upstream emits it.
+  - **No voiceprints, no identity.** Speakers are per-request integers, not
+    UUIDs. `resolveSpeakers` on top of live Sortformer segments is still the
+    interesting synthesis — and still ours to build.
+  - **One model per capability per process.** The `model` field is accepted and
+    ignored. Dispatching on `model` means one process per model.
+  - **No SSE.** Streaming transcription is the WebSocket only, and its protocol
+    is project-specific, explicitly *not* the OpenAI Realtime API.
+  - `verbose_json` omits OpenAI's `segments[]`, `temperature`,
+    `timestamp_granularities`; TTS accepts only `speed: 1.0` and `wav`/`pcm`.
+
+  **Before oidio binds to it**, these have to be true — none are today:
+  - **Diarization past 4 speakers.** `main` gates the converter to rel_pos NEST
+    Sortformer, i.e. `diar_streaming_sortformer_4spk-v2` only. Nemotron 3
+    diarization (8 speakers) is **PR #50**, opened 2026-09-23, still open, CI
+    unstable; it adds a new `src/asr/encoder/rope_transformer.{cpp,h}`. Watch it
+    merge.
+  - **A release that matches `main`.** The only tag is **v0.1.0 (2026-08-19)**.
+    It already had ASR, 4-speaker diarization, NMT and TTS — and `/health` — but
+    VoiceChat/S2S landed after it. The prebuilt archive and `main` are a month
+    apart; binding to a README feature means building from source (CMake 3.26+,
+    Ninja, C++17, SentencePiece dev headers, pinned ggml patch series).
+  - C++-only still. No Go bindings, so the integration is the server, not a link.
+
+  **Cheap integration path** (unchanged, and it is the point): run
+  `nemo-speech serve --asr-model <gguf> --diar-model sortformer --host 0.0.0.0
+  --port <p>`, let corrallm proxy it as a second audio backend behind `/health`.
+  Revisit when PR #50 merges and a release carries it.
